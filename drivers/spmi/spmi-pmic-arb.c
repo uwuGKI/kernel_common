@@ -15,6 +15,7 @@
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/of_irq.h>
+#include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/slab.h>
 #include <linux/spmi.h>
@@ -1792,6 +1793,81 @@ static void spmi_pmic_arb_deregister_buses(struct spmi_pmic_arb *pmic_arb)
 		irq_domain_remove(bus->domain);
 	}
 }
+
+
+/* Resolve the writable arbiter channel using the live APID ownership map. */
+int spmi_pmic_arb_map_address(const struct device *dev, u32 address,
+                            struct resource *result)
+{
+	struct device_node *node, *parent;
+	struct platform_device *pdev;
+	struct spmi_pmic_arb *arb;
+	struct resource *channels;
+	unsigned long flags;
+	resource_size_t size;
+	int i, offset, ret = -ENODEV;
+	u8 sid = (address >> 16) & 0xf;
+	u16 reg = address & 0xffff;
+
+	if (!dev || !dev->of_node || !result || (address & ~0xfffffU))
+		return -EINVAL;
+	node = of_parse_phandle(dev->of_node, "qcom,pmic-arb", 0);
+	if (!node)
+		return -ENODEV;
+	pdev = of_find_device_by_node(node);
+	if (!pdev) {
+		parent = of_get_parent(node);
+		pdev = of_find_device_by_node(parent);
+		of_node_put(parent);
+	}
+	if (!pdev) {
+		of_node_put(node);
+		return -EPROBE_DEFER;
+	}
+	device_lock(&pdev->dev);
+	arb = platform_get_drvdata(pdev);
+	if (!arb || !arb->buses_available) {
+		ret = -EPROBE_DEFER;
+		goto out;
+	}
+	if (arb->ver_ops != &pmic_arb_v5 && arb->ver_ops != &pmic_arb_v7) {
+		ret = -EOPNOTSUPP;
+		goto out;
+	}
+	channels = platform_get_resource_byname(pdev, IORESOURCE_MEM, "chnls");
+	if (!channels)
+		goto out;
+	size = arb->ver_ops == &pmic_arb_v7 ? 0x1000 : 0x10000;
+	for (i = 0; i < arb->buses_available; i++) {
+		struct spmi_pmic_arb_bus *bus = arb->buses[i];
+
+		if (node != pdev->dev.of_node && node != bus->spmic->dev.of_node)
+			continue;
+		raw_spin_lock_irqsave(&bus->lock, flags);
+		offset = arb->ver_ops->offset(bus, sid, reg, PMIC_ARB_CHANNEL_RW);
+		raw_spin_unlock_irqrestore(&bus->lock, flags);
+		if (offset < 0) {
+			ret = offset;
+			continue;
+		}
+		if (size > resource_size(channels) ||
+		    (resource_size_t)offset > resource_size(channels) - size) {
+			ret = -ERANGE;
+			break;
+		}
+		result->start = channels->start + offset;
+		result->end = result->start + size - 1;
+		result->flags = IORESOURCE_MEM;
+		ret = 0;
+		break;
+	}
+out:
+	device_unlock(&pdev->dev);
+	put_device(&pdev->dev);
+	of_node_put(node);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(spmi_pmic_arb_map_address);
 
 static int spmi_pmic_arb_probe(struct platform_device *pdev)
 {

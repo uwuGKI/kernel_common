@@ -189,4 +189,8 @@ int spmi_command_sleep(struct spmi_device *sdev);
 int spmi_command_wakeup(struct spmi_device *sdev);
 int spmi_command_shutdown(struct spmi_device *sdev);
 
+struct resource;
+int spmi_pmic_arb_map_address(const struct device *dev, u32 address,
+                            struct resource *result);
+
 #endif

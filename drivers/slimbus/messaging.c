@@ -113,6 +113,7 @@ int slim_do_transfer(struct slim_controller *ctrl, struct slim_msg_txn *txn)
 	bool need_tid = false, clk_pause_msg = false;
 	int ret;
 	unsigned long time_left;
+	struct completion *comp = NULL;
 
 	/*
 	 * do not vote for runtime-PM if the transactions are part of clock
@@ -124,25 +125,56 @@ int slim_do_transfer(struct slim_controller *ctrl, struct slim_msg_txn *txn)
 		 txn->mc <= SLIM_MSG_MC_RECONFIGURE_NOW))
 		clk_pause_msg = true;
 
-	if (!clk_pause_msg) {
-		ret = pm_runtime_get_sync(ctrl->dev);
-		if (ctrl->sched.clk_state != SLIM_CLK_ACTIVE) {
-			dev_err(ctrl->dev, "ctrl wrong state:%d, ret:%d\n",
-				ctrl->sched.clk_state, ret);
-			goto slim_xfer_err;
-		}
-	}
 	/* Initialize tid to invalid value */
 	txn->tid = 0;
 	need_tid = slim_tid_txn(txn->mt, txn->mc);
 
+	/*
+	 * Reserve the TID before taking the runtime-PM reference: if the TID
+	 * allocation fails there is then nothing to unwind.  Vendor 5.15 uses
+	 * the same order.  The old order leaked the pm_runtime_get_sync()
+	 * reference (and left txn->tid == 0 in the error path).
+	 */
 	if (need_tid) {
 		ret = slim_alloc_txn_tid(ctrl, txn);
 		if (ret)
 			return ret;
 
-		if (!txn->msg->comp)
+		if (!txn->msg->comp) {
+			comp = txn->comp;
 			txn->comp = &done;
+		}
+	}
+
+	if (!clk_pause_msg) {
+		ret = pm_runtime_get_sync(ctrl->dev);
+		if (ret < 0) {
+			dev_err(ctrl->dev, "runtime resume failed ret:%d\n", ret);
+			if (need_tid)
+				slim_free_txn_tid(ctrl, txn);
+			/*
+			 * pm_runtime_get_sync() keeps the usage counter incremented
+			 * even on failure: drop it again.  The PM core already
+			 * moved the device back to RPM_SUSPENDED.
+			 */
+			pm_runtime_put_noidle(ctrl->dev);
+			if (need_tid && !txn->msg->comp)
+				txn->comp = comp;
+			return ret;
+		}
+
+		if (ctrl->sched.clk_state != SLIM_CLK_ACTIVE) {
+			dev_err(ctrl->dev, "ctrl wrong state:%d, ret:%d\n",
+				ctrl->sched.clk_state, ret);
+			ret = -EIO;
+			if (need_tid) {
+				slim_free_txn_tid(ctrl, txn);
+				txn->tid = 0;
+				if (!txn->msg->comp)
+					txn->comp = comp;
+			}
+			goto slim_xfer_err;
+		}
 	}
 
 	ret = ctrl->xfer_msg(ctrl, txn);
@@ -155,8 +187,21 @@ int slim_do_transfer(struct slim_controller *ctrl, struct slim_msg_txn *txn)
 							msecs_to_jiffies(ms));
 		if (!time_left) {
 			ret = -ETIMEDOUT;
+			txn->comp = NULL;
 			slim_free_txn_tid(ctrl, txn);
 		}
+	} else if (ret && txn->tid) {
+		/*
+		 * The message was not handed to the controller or failed before a
+		 * response could ever arrive: release the TID and let the common
+		 * cleanup below drop the runtime-PM vote (txn->tid == 0).
+		 * Check txn->tid rather than need_tid: the NGD controller assigns
+		 * a TID itself for some core messages (need_tid == false).
+		 */
+		slim_free_txn_tid(ctrl, txn);
+		txn->tid = 0;
+		if (!txn->msg->comp)
+			txn->comp = comp;
 	}
 
 	if (ret)

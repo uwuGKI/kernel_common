@@ -15,6 +15,7 @@
 #include <linux/sched/smt.h>
 #include <linux/unistd.h>
 #include <linux/cpu.h>
+#include <linux/cpu_thermal_pause.h>
 #include <linux/oom.h>
 #include <linux/rcupdate.h>
 #include <linux/delay.h>
@@ -87,6 +88,11 @@ struct cpuhp_cpu_state {
 static DEFINE_PER_CPU(struct cpuhp_cpu_state, cpuhp_state) = {
 	.fail = CPUHP_INVALID,
 };
+
+#ifdef CONFIG_HOTPLUG_CPU
+/* Protected by cpu_add_remove_lock, including ordinary online requests. */
+static cpumask_t thermal_pause_cpus;
+#endif
 
 #ifdef CONFIG_SMP
 cpumask_t cpus_booted_once_mask;
@@ -1488,7 +1494,7 @@ static int cpu_down_maps_locked(unsigned int cpu, enum cpuhp_state target)
 	 * an empty sched_domain span.
 	 */
 	for_each_cpu_and(cpu, cpu_online_mask, housekeeping_cpumask(HK_TYPE_DOMAIN)) {
-		if (cpu != work.cpu)
+		if (cpu != work.cpu && cpu_active(cpu))
 			return work_on_cpu(cpu, __cpu_down_maps_locked, &work);
 	}
 	return -EBUSY;
@@ -1714,6 +1720,11 @@ static int cpu_up(unsigned int cpu, enum cpuhp_state target)
 		goto out;
 	}
 
+#ifdef CONFIG_HOTPLUG_CPU
+	/* Keep outstanding thermal requests across a full offline/online cycle. */
+	if (cpumask_test_cpu(cpu, &thermal_pause_cpus))
+		target = min_t(enum cpuhp_state, target, CPUHP_AP_ACTIVE - 1);
+#endif
 	err = _cpu_up(cpu, 0, target);
 out:
 	cpu_maps_update_done();
@@ -1746,6 +1757,8 @@ int add_cpu(unsigned int cpu)
 	return ret;
 }
 EXPORT_SYMBOL_GPL(add_cpu);
+
+#include "cpu-thermal-pause.h"
 
 /**
  * bringup_hibernate_cpu - Bring up the CPU that we hibernated on

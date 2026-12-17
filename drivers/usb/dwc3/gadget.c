@@ -10,6 +10,7 @@
 
 #include <linux/kernel.h>
 #include <linux/delay.h>
+#include <linux/ktime.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/platform_device.h>
@@ -2700,6 +2701,8 @@ static void dwc3_gadget_disable_irq(struct dwc3 *dwc);
 static void __dwc3_gadget_stop(struct dwc3 *dwc);
 static int __dwc3_gadget_start(struct dwc3 *dwc);
 
+static ktime_t dwc3_last_soft_disconnect_kt;
+
 static int dwc3_gadget_soft_disconnect(struct dwc3 *dwc)
 {
 	unsigned long flags;
@@ -2769,6 +2772,7 @@ static int dwc3_gadget_soft_disconnect(struct dwc3 *dwc)
 	__dwc3_gadget_stop(dwc);
 	spin_unlock_irqrestore(&dwc->lock, flags);
 
+	dwc3_last_soft_disconnect_kt = ktime_get();
 	usb_gadget_set_state(dwc->gadget, USB_STATE_NOTATTACHED);
 
 	return ret;
@@ -2787,6 +2791,20 @@ static int dwc3_gadget_soft_connect(struct dwc3 *dwc)
 	ret = dwc3_core_soft_reset(dwc);
 	if (ret)
 		return ret;
+
+	/*
+	 * Ensure D+ pullup remains deasserted (SE0) long enough (>= 350ms)
+	 * across USB 2.0 High-Speed hubs (Interrupt IN bInterval=12 = 256ms +
+	 * debounce) during rapid UDC unbind/rebind (e.g. `adb root`), so the
+	 * host hub reliably detects port disconnect and issues a fresh USB bus
+	 * reset + SetConfiguration after DCTL.CSftRst resets DEVADDR to 0.
+	 */
+	if (dwc3_last_soft_disconnect_kt) {
+		s64 elapsed_ms = ktime_ms_delta(ktime_get(),
+						dwc3_last_soft_disconnect_kt);
+		if (elapsed_ms >= 0 && elapsed_ms < 350)
+			msleep(350 - (unsigned int)elapsed_ms);
+	}
 
 	dwc3_event_buffers_setup(dwc);
 	__dwc3_gadget_start(dwc);

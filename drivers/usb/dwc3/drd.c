@@ -11,6 +11,7 @@
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/property.h>
+#include <linux/usb/gadget.h>
 
 #include "debug.h"
 #include "core.h"
@@ -443,6 +444,8 @@ static int dwc3_drd_notifier(struct notifier_block *nb,
 
 #if IS_ENABLED(CONFIG_USB_ROLE_SWITCH)
 #define ROLE_SWITCH 1
+static enum usb_role dwc3_cached_usb_role = USB_ROLE_DEVICE;
+
 static int dwc3_usb_role_switch_set(struct usb_role_switch *sw,
 				    enum usb_role role)
 {
@@ -464,8 +467,18 @@ static int dwc3_usb_role_switch_set(struct usb_role_switch *sw,
 		break;
 	}
 
+	dwc3_cached_usb_role = role;
 	dwc3_pre_set_role(dwc, role);
 	dwc3_set_mode(dwc, mode);
+
+	if (mode == DWC3_GCTL_PRTCAP_DEVICE) {
+		if (dwc->current_dr_role != DWC3_GCTL_PRTCAP_DEVICE)
+			flush_work(&dwc->drd_work);
+		if (dwc->gadget)
+			usb_udc_vbus_handler(dwc->gadget,
+					     role == USB_ROLE_DEVICE);
+	}
+
 	return 0;
 }
 
@@ -481,7 +494,8 @@ static enum usb_role dwc3_usb_role_switch_get(struct usb_role_switch *sw)
 		role = USB_ROLE_HOST;
 		break;
 	case DWC3_GCTL_PRTCAP_DEVICE:
-		role = USB_ROLE_DEVICE;
+		role = (dwc3_cached_usb_role == USB_ROLE_NONE) ?
+			USB_ROLE_NONE : USB_ROLE_DEVICE;
 		break;
 	case DWC3_GCTL_PRTCAP_OTG:
 		role = dwc->current_otg_role;

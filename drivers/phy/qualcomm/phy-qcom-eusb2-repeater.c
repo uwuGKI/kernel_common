@@ -127,7 +127,7 @@ static int eusb2_repeater_init(struct phy *phy)
 	if (ret)
 		return ret;
 
-	regmap_write(regmap, base + EUSB2_EN_CTL1, EUSB2_RPTR_EN);
+	regmap_update_bits(regmap, base + EUSB2_EN_CTL1, EUSB2_RPTR_EN, EUSB2_RPTR_EN);
 
 	/* Write registers from init table */
 	for (int i = 0; i < rptr->cfg->init_tbl_num; i++)
@@ -147,13 +147,27 @@ static int eusb2_repeater_init(struct phy *phy)
 	if (!of_property_read_u8(np, "qcom,tune-res-fsdif", &val))
 		regmap_write(regmap, base + EUSB2_TUNE_RES_FSDIF, val);
 
-	/* Wait for status OK */
-	ret = regmap_read_poll_timeout(regmap, base + EUSB2_RPTR_STATUS, poll_val,
-				       poll_val & RPTR_OK, 10, 5);
-	if (ret)
-		dev_err(rptr->dev, "initialization timed-out\n");
+	/* Apply downstream board eye-diagram override pairs: <val reg_offset ...> */
+	{
+		int seq_cnt = of_property_count_u32_elems(np, "qcom,param-override-seq");
+		if (seq_cnt > 0 && (seq_cnt % 2) == 0 && seq_cnt <= 64) {
+			u32 seq[64];
+			if (!of_property_read_u32_array(np, "qcom,param-override-seq", seq, seq_cnt)) {
+				for (int i = 0; i < seq_cnt; i += 2)
+					regmap_write(regmap, base + seq[i + 1], seq[i]);
+				dev_info(rptr->dev, "applied qcom,param-override-seq (%d regs)\n",
+					 seq_cnt / 2);
+			}
+		}
+	}
 
-	return ret;
+	/* Wait for status OK (relaxed to 100us; warn-only on timeout like downstream 5.15) */
+	ret = regmap_read_poll_timeout(regmap, base + EUSB2_RPTR_STATUS, poll_val,
+				       poll_val & RPTR_OK, 10, 100);
+	if (ret)
+		dev_warn(rptr->dev, "RPTR_OK poll timed-out (status=0x%x), continuing\n", poll_val);
+
+	return 0;
 }
 
 static int eusb2_repeater_set_mode(struct phy *phy,
@@ -170,8 +184,8 @@ static int eusb2_repeater_set_mode(struct phy *phy,
 		 * per eUSB 1.2 Spec. Below implement software workaround until
 		 * PHY and controller is fixing seen observation.
 		 */
-		regmap_write(regmap, base + EUSB2_FORCE_EN_5, F_CLK_19P2M_EN);
-		regmap_write(regmap, base + EUSB2_FORCE_VAL_5, V_CLK_19P2M_EN);
+		regmap_update_bits(regmap, base + EUSB2_FORCE_EN_5, F_CLK_19P2M_EN, F_CLK_19P2M_EN);
+		regmap_update_bits(regmap, base + EUSB2_FORCE_VAL_5, V_CLK_19P2M_EN, V_CLK_19P2M_EN);
 		break;
 	case PHY_MODE_USB_DEVICE:
 		/*
@@ -180,8 +194,8 @@ static int eusb2_repeater_set_mode(struct phy *phy,
 		 * repeater doesn't clear previous value due to shared
 		 * regulators (say host <-> device mode switch).
 		 */
-		regmap_write(regmap, base + EUSB2_FORCE_EN_5, 0);
-		regmap_write(regmap, base + EUSB2_FORCE_VAL_5, 0);
+		regmap_update_bits(regmap, base + EUSB2_FORCE_EN_5, F_CLK_19P2M_EN, 0);
+		regmap_update_bits(regmap, base + EUSB2_FORCE_VAL_5, V_CLK_19P2M_EN, 0);
 		break;
 	default:
 		return -EINVAL;

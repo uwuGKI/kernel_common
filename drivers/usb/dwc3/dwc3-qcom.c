@@ -79,6 +79,7 @@ struct dwc3_qcom {
 	u8			num_ports;
 
 	enum usb_dr_mode	mode;
+	bool			ignore_pipe_clk;
 	bool			is_suspended;
 	bool			pm_suspended;
 	struct icc_path		*icc_path_ddr;
@@ -369,6 +370,8 @@ static int dwc3_qcom_suspend(struct dwc3_qcom *qcom, bool wakeup)
 	return 0;
 }
 
+static void dwc3_qcom_select_utmi_clk(struct dwc3_qcom *qcom);
+
 static int dwc3_qcom_resume(struct dwc3_qcom *qcom, bool wakeup)
 {
 	int ret;
@@ -394,6 +397,15 @@ static int dwc3_qcom_resume(struct dwc3_qcom *qcom, bool wakeup)
 				  pwr_evnt_irq_stat_reg[i],
 				  PWR_EVNT_LPM_IN_L2_MASK | PWR_EVNT_LPM_OUT_L2_MASK);
 	}
+
+	/*
+	 * USB3_GDSC power collapse during deep system suspend resets QSCRATCH.
+	 * Restore UTMI pipe-clk muxing and VBUS override before dwc3_pm_resume()
+	 * runs core soft-reset and restarts gadget pullup.
+	 */
+	if (qcom->ignore_pipe_clk)
+		dwc3_qcom_select_utmi_clk(qcom);
+	dwc3_qcom_vbus_override_enable(qcom, qcom->current_role == USB_ROLE_DEVICE);
 
 	qcom->is_suspended = false;
 
@@ -565,24 +577,23 @@ static void dwc3_qcom_set_role_notifier(struct dwc3 *dwc, enum usb_role next_rol
 	if (qcom->current_role == next_role)
 		return;
 
-	if (pm_runtime_resume_and_get(qcom->dev)) {
+	/*
+	 * Update current_role before resuming so dwc3_qcom_run_stop_notifier()
+	 * sees the target role if resume restarts gadget run/stop.
+	 */
+	qcom->current_role = next_role;
+
+	if (pm_runtime_resume_and_get(qcom->dev) < 0) {
 		dev_dbg(qcom->dev, "Failed to resume device\n");
 		return;
 	}
 
-	if (qcom->current_role == USB_ROLE_DEVICE)
-		dwc3_qcom_vbus_override_enable(qcom, false);
-	else if (qcom->current_role != USB_ROLE_DEVICE)
-		dwc3_qcom_vbus_override_enable(qcom, true);
+	if (qcom->ignore_pipe_clk)
+		dwc3_qcom_select_utmi_clk(qcom);
+	dwc3_qcom_vbus_override_enable(qcom, next_role == USB_ROLE_DEVICE);
 
 	pm_runtime_mark_last_busy(qcom->dev);
-	pm_runtime_put_sync(qcom->dev);
-
-	/*
-	 * Current role changes via usb_role_switch_set_role callback protected
-	 * internally by mutex lock.
-	 */
-	qcom->current_role = next_role;
+	pm_runtime_put_autosuspend(qcom->dev);
 }
 
 static void dwc3_qcom_run_stop_notifier(struct dwc3 *dwc, bool is_on)
@@ -590,15 +601,17 @@ static void dwc3_qcom_run_stop_notifier(struct dwc3 *dwc, bool is_on)
 	struct dwc3_qcom *qcom = to_dwc3_qcom(dwc);
 
 	/*
-	 * When autosuspend is enabled and controller goes to suspend
-	 * after removing UDC from userspace, the next UDC write needs
-	 * setting of QSCRATCH VBUS_VALID to "1" to generate a connect
-	 * done event.
+	 * Clear QSCRATCH VBUS_VALID on soft-disconnect so DWC3 & eUSB2 drop
+	 * session cleanly; re-assert VBUS_VALID on soft-connect only when in
+	 * USB_ROLE_DEVICE so unplugged UDC restarts do not phantom-connect.
 	 */
-	if (!is_on)
+	if (!is_on) {
+		dwc3_qcom_vbus_override_enable(qcom, false);
 		return;
+	}
 
-	dwc3_qcom_vbus_override_enable(qcom, true);
+	if (qcom->current_role == USB_ROLE_DEVICE)
+		dwc3_qcom_vbus_override_enable(qcom, true);
 	pm_runtime_mark_last_busy(qcom->dev);
 }
 
@@ -680,6 +693,7 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
 	 */
 	ignore_pipe_clk = device_property_read_bool(dev,
 				"qcom,select-utmi-as-pipe-clk");
+	qcom->ignore_pipe_clk = ignore_pipe_clk;
 	if (ignore_pipe_clk)
 		dwc3_qcom_select_utmi_clk(qcom);
 
@@ -804,6 +818,9 @@ static int dwc3_qcom_runtime_suspend(struct device *dev)
 	struct dwc3_qcom *qcom = to_dwc3_qcom(dwc);
 	int ret;
 
+	if (qcom->current_role != USB_ROLE_NONE)
+		return -EBUSY;
+
 	ret = dwc3_runtime_suspend(&qcom->dwc);
 	if (ret)
 		return ret;
@@ -826,7 +843,13 @@ static int dwc3_qcom_runtime_resume(struct device *dev)
 
 static int dwc3_qcom_runtime_idle(struct device *dev)
 {
-	return dwc3_runtime_idle(dev_get_drvdata(dev));
+	struct dwc3 *dwc = dev_get_drvdata(dev);
+	struct dwc3_qcom *qcom = to_dwc3_qcom(dwc);
+
+	if (qcom->current_role != USB_ROLE_NONE)
+		return -EBUSY;
+
+	return dwc3_runtime_idle(dwc);
 }
 
 static const struct dev_pm_ops dwc3_qcom_dev_pm_ops = {

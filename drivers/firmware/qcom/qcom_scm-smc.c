@@ -67,19 +67,39 @@ static void fill_wq_resume_args(struct arm_smccc_args *resume, u32 smc_call_ctx)
 	resume->args[2] = smc_call_ctx;
 }
 
+static void fill_wq_wake_ack_args(struct arm_smccc_args *wake_ack, u32 smc_call_ctx)
+{
+	memset(wake_ack->args, 0, sizeof(wake_ack->args[0]) * ARRAY_SIZE(wake_ack->args));
+
+	wake_ack->args[0] = ARM_SMCCC_CALL_VAL(ARM_SMCCC_STD_CALL,
+					ARM_SMCCC_SMC_64, ARM_SMCCC_OWNER_SIP,
+					SCM_SMC_FNID(QCOM_SCM_SVC_WAITQ, QCOM_SCM_WAITQ_ACK));
+
+	wake_ack->args[1] = QCOM_SCM_ARGS(1);
+
+	wake_ack->args[2] = smc_call_ctx;
+}
+
 int scm_get_wq_ctx(u32 *wq_ctx, u32 *flags, u32 *more_pending)
 {
 	int ret;
 	struct arm_smccc_res get_wq_res;
 	struct arm_smccc_args get_wq_ctx = {0};
 
-	get_wq_ctx.args[0] = ARM_SMCCC_CALL_VAL(ARM_SMCCC_FAST_CALL,
+	get_wq_ctx.args[0] = ARM_SMCCC_CALL_VAL(ARM_SMCCC_STD_CALL,
 				ARM_SMCCC_SMC_64, ARM_SMCCC_OWNER_SIP,
 				SCM_SMC_FNID(QCOM_SCM_SVC_WAITQ, QCOM_SCM_WAITQ_GET_WQ_CTX));
 
-	/* Guaranteed to return only success or error, no WAITQ_* */
+	/* Match SM8550 5.15 STD_CALL first; fallback to FAST_CALL if unsupported */
 	__scm_smc_do_quirk(&get_wq_ctx, &get_wq_res);
 	ret = get_wq_res.a0;
+	if ((long)ret < 0) {
+		get_wq_ctx.args[0] = ARM_SMCCC_CALL_VAL(ARM_SMCCC_FAST_CALL,
+					ARM_SMCCC_SMC_64, ARM_SMCCC_OWNER_SIP,
+					SCM_SMC_FNID(QCOM_SCM_SVC_WAITQ, QCOM_SCM_WAITQ_GET_WQ_CTX));
+		__scm_smc_do_quirk(&get_wq_ctx, &get_wq_res);
+		ret = get_wq_res.a0;
+	}
 	if (ret)
 		return ret;
 
@@ -90,29 +110,52 @@ int scm_get_wq_ctx(u32 *wq_ctx, u32 *flags, u32 *more_pending)
 	return 0;
 }
 
+#define IS_WAITQ_SLEEP_OR_WAKE(r) \
+	((r)->a0 == QCOM_SCM_WAITQ_SLEEP || (r)->a0 == QCOM_SCM_WAITQ_WAKE)
+
 static int __scm_smc_do_quirk_handle_waitq(struct device *dev, struct arm_smccc_args *waitq,
 					   struct arm_smccc_res *res)
 {
 	int ret;
-	u32 wq_ctx, smc_call_ctx;
-	struct arm_smccc_args resume;
+	u32 wq_ctx, smc_call_ctx, flags;
+	u32 wake_wq_ctx = 0, wake_flags = 0;
+	bool has_wake = false;
+	struct arm_smccc_args next_call;
 	struct arm_smccc_args *smc = waitq;
 
 	do {
 		__scm_smc_do_quirk(smc, res);
 
-		if (res->a0 == QCOM_SCM_WAITQ_SLEEP) {
+		if (IS_WAITQ_SLEEP_OR_WAKE(res)) {
 			wq_ctx = res->a1;
 			smc_call_ctx = res->a2;
+			flags = res->a3;
 
-			ret = qcom_scm_wait_for_wq_completion(wq_ctx);
-			if (ret)
-				return ret;
+			if (res->a0 == QCOM_SCM_WAITQ_SLEEP) {
+				if (has_wake) {
+					qcom_scm_waitq_wakeup(wake_wq_ctx, wake_flags);
+					has_wake = false;
+				}
+				mutex_unlock(&qcom_scm_lock);
+				ret = qcom_scm_wait_for_wq_completion(wq_ctx);
+				mutex_lock(&qcom_scm_lock);
+				if (ret)
+					return ret;
 
-			fill_wq_resume_args(&resume, smc_call_ctx);
-			smc = &resume;
+				fill_wq_resume_args(&next_call, smc_call_ctx);
+				smc = &next_call;
+			} else {
+				wake_wq_ctx = wq_ctx;
+				wake_flags = flags;
+				has_wake = true;
+				fill_wq_wake_ack_args(&next_call, smc_call_ctx);
+				smc = &next_call;
+			}
+		} else if ((long)res->a0 >= 0 && has_wake) {
+			qcom_scm_waitq_wakeup(wake_wq_ctx, wake_flags);
+			has_wake = false;
 		}
-	} while (res->a0 == QCOM_SCM_WAITQ_SLEEP);
+	} while (IS_WAITQ_SLEEP_OR_WAKE(res));
 
 	return 0;
 }

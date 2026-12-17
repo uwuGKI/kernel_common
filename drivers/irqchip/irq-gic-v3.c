@@ -1515,19 +1515,23 @@ static void gic_cpu_pm_init(void)
 static inline void gic_cpu_pm_init(void) { }
 #endif /* CONFIG_CPU_PM */
 
+#include "irq-gic-v3-sm8550-pm.h"
+
 #ifdef CONFIG_PM
 static int gic_v3_suspend(void)
 {
 	trace_android_vh_gic_v3_suspend(&gic_data);
-	return 0;
+	return gic_sm8550_pm_suspend();
 }
 
 static struct syscore_ops gic_syscore_ops = {
 	.suspend = gic_v3_suspend,
+	.resume = gic_sm8550_pm_resume,
 };
 
 static void gic_syscore_init(void)
 {
+	gic_sm8550_pm_init();
 	register_syscore_ops(&gic_syscore_ops);
 }
 

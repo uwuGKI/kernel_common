@@ -142,6 +142,7 @@ struct qcom_geni_serial_port {
 
 	struct qcom_geni_private_data private_data;
 	const struct qcom_geni_device_data *dev_data;
+	atomic_t pm_vote;
 };
 
 static const struct uart_ops qcom_geni_console_pops;
@@ -1707,6 +1708,36 @@ static const struct uart_ops qcom_geni_console_pops = {
 	.pm = qcom_geni_serial_pm,
 };
 
+#define MSM_GENI_SERIAL_TIOCFAULT	0x54EC
+#define MSM_GENI_SERIAL_TIOCPMGET	0x54ED
+#define MSM_GENI_SERIAL_TIOCPMPUT	0x54EE
+#define MSM_GENI_SERIAL_TIOCPMACT	0x54EF
+
+static int qcom_geni_serial_ioctl(struct uart_port *uport, unsigned int cmd,
+				  unsigned long arg)
+{
+	struct qcom_geni_serial_port *port = to_dev_port(uport);
+
+	switch (cmd) {
+	case MSM_GENI_SERIAL_TIOCPMGET:
+		atomic_set(&port->pm_vote, 1);
+		if (uport->dev && pm_runtime_enabled(uport->dev))
+			pm_runtime_get_sync(uport->dev);
+		return 0;
+	case MSM_GENI_SERIAL_TIOCPMPUT:
+		atomic_set(&port->pm_vote, 0);
+		if (uport->dev && pm_runtime_enabled(uport->dev))
+			pm_runtime_put_noidle(uport->dev);
+		return 0;
+	case MSM_GENI_SERIAL_TIOCPMACT:
+		return atomic_read(&port->pm_vote);
+	case MSM_GENI_SERIAL_TIOCFAULT:
+		return 0;
+	default:
+		return -ENOIOCTLCMD;
+	}
+}
+
 static const struct uart_ops qcom_geni_uart_pops = {
 	.tx_empty = qcom_geni_serial_tx_empty,
 	.stop_tx = qcom_geni_serial_stop_tx_dma,
@@ -1721,6 +1752,7 @@ static const struct uart_ops qcom_geni_uart_pops = {
 	.type = qcom_geni_serial_get_type,
 	.set_mctrl = qcom_geni_serial_set_mctrl,
 	.get_mctrl = qcom_geni_serial_get_mctrl,
+	.ioctl = qcom_geni_serial_ioctl,
 	.pm = qcom_geni_serial_pm,
 };
 

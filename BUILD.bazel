@@ -3712,4 +3712,11 @@ pkg_zip(
 
 exports_files([
     "Makefile",
+    "drivers/hwtracing/stm/stm.h",
+    "include/trace/events/ipi.h",
+    "include/trace/events/power.h",
+    "include/trace/hooks/cpuidle.h",
+    "include/trace/hooks/pm_domain.h",
+    "kernel/printk/printk_ringbuffer.h",
+    "sound/soc/codecs/hdmi-codec.c",
 ])

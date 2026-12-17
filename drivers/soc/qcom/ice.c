@@ -71,6 +71,11 @@ union crypto_cfg {
 #define QCOM_ICE_HWKM_CRYPTO_BIST_DONE_V2	BIT(7)
 #define QCOM_ICE_HWKM_BIST_DONE_V2		BIT(9)
 
+#define QCOM_ICE_REG_HWKM_TZ_TPKEY_RECEIVE_CTL	(HWKM_OFFSET + 0x101c)
+#define QCOM_ICE_REG_HWKM_TZ_TPKEY_RECEIVE_STS	(HWKM_OFFSET + 0x1020)
+#define QCOM_ICE_HWKM_TPKEY_EN			BIT(8)
+#define QCOM_ICE_HWKM_SLAVE_TPKEY_VAL		0x18c
+
 #define QCOM_ICE_REG_HWKM_BANK0_BANKN_IRQ_STATUS (HWKM_OFFSET + 0x2008)
 #define QCOM_ICE_HWKM_RSP_FIFO_CLEAR_VAL	BIT(3)
 
@@ -86,10 +91,19 @@ union crypto_cfg {
 #define qcom_ice_readl(engine, reg)	\
 	readl((engine)->base + (reg))
 
-static bool qcom_ice_use_wrapped_keys;
+static bool qcom_ice_use_wrapped_keys = true;
 module_param_named(use_wrapped_keys, qcom_ice_use_wrapped_keys, bool, 0660);
 MODULE_PARM_DESC(use_wrapped_keys,
 		 "Support wrapped keys instead of raw keys, if available on the platform");
+
+static int (*qcom_ice_tpkey_broadcast_cb)(void);
+
+void qcom_ice_register_tpkey_cb(int (*cb)(void))
+{
+	WRITE_ONCE(qcom_ice_tpkey_broadcast_cb, cb);
+	pr_info("qcom-ice: registered TME HWKM master TPKEY broadcast callback\n");
+}
+EXPORT_SYMBOL_GPL(qcom_ice_register_tpkey_cb);
 
 struct qcom_ice {
 	struct device *dev;
@@ -99,6 +113,7 @@ struct qcom_ice {
 	struct clk *iface_clk;
 	bool use_hwkm;
 	bool hwkm_init_complete;
+	bool tpkey_received;
 };
 
 static DEFINE_XARRAY(ice_handles);
@@ -212,18 +227,20 @@ static int qcom_ice_wait_bist_status(struct qcom_ice *ice)
 		return err;
 	}
 
-	if (ice->use_hwkm &&
-	    qcom_ice_readl(ice, QCOM_ICE_REG_HWKM_TZ_KM_STATUS) !=
-	    (QCOM_ICE_HWKM_KT_CLEAR_DONE |
-	     QCOM_ICE_HWKM_BOOT_CMD_LIST0_DONE |
-	     QCOM_ICE_HWKM_BOOT_CMD_LIST1_DONE |
-	     QCOM_ICE_HWKM_CRYPTO_BIST_DONE_V2 |
-	     QCOM_ICE_HWKM_BIST_DONE_V2)) {
-		dev_err(ice->dev, "HWKM self-test error!\n");
-		/*
-		 * Too late to revoke use_hwkm here, as it was already
-		 * propagated up the stack into the crypto capabilities.
-		 */
+	{
+		u32 req_mask = QCOM_ICE_HWKM_KT_CLEAR_DONE |
+			       QCOM_ICE_HWKM_BOOT_CMD_LIST0_DONE |
+			       QCOM_ICE_HWKM_BOOT_CMD_LIST1_DONE |
+			       QCOM_ICE_HWKM_CRYPTO_BIST_DONE_V2 |
+			       QCOM_ICE_HWKM_BIST_DONE_V2;
+		u32 km_sts = ice->use_hwkm ? qcom_ice_readl(ice, QCOM_ICE_REG_HWKM_TZ_KM_STATUS) : req_mask;
+		if (ice->use_hwkm && (km_sts & req_mask) != req_mask) {
+			dev_err(ice->dev, "HWKM self-test error! status=0x%x\n", km_sts);
+			/*
+			 * Too late to revoke use_hwkm here, as it was already
+			 * propagated up the stack into the crypto capabilities.
+			 */
+		}
 	}
 	return 0;
 }
@@ -264,6 +281,37 @@ static void qcom_ice_hwkm_init(struct qcom_ice *ice)
 	/* Clear the HWKM response FIFO. */
 	qcom_ice_writel(ice, QCOM_ICE_HWKM_RSP_FIFO_CLEAR_VAL,
 			QCOM_ICE_REG_HWKM_BANK0_BANKN_IRQ_STATUS);
+	wmb();
+
+	ice->tpkey_received = false;
+	{
+		int (*tp_cb)(void) = READ_ONCE(qcom_ice_tpkey_broadcast_cb);
+		if (tp_cb) {
+			u32 tpctl, tpsts;
+			int tprc;
+
+			tpctl = qcom_ice_readl(ice, QCOM_ICE_REG_HWKM_TZ_TPKEY_RECEIVE_CTL);
+			qcom_ice_writel(ice, tpctl & ~QCOM_ICE_HWKM_TPKEY_EN,
+					QCOM_ICE_REG_HWKM_TZ_TPKEY_RECEIVE_CTL);
+			wmb();
+			qcom_ice_writel(ice, QCOM_ICE_HWKM_SLAVE_TPKEY_VAL,
+					QCOM_ICE_REG_HWKM_TZ_TPKEY_RECEIVE_CTL);
+			wmb();
+			tprc = tp_cb();
+			tpsts = qcom_ice_readl(ice, QCOM_ICE_REG_HWKM_TZ_TPKEY_RECEIVE_STS);
+			tpctl = qcom_ice_readl(ice, QCOM_ICE_REG_HWKM_TZ_TPKEY_RECEIVE_CTL);
+			qcom_ice_writel(ice, tpctl & ~QCOM_ICE_HWKM_TPKEY_EN,
+					QCOM_ICE_REG_HWKM_TZ_TPKEY_RECEIVE_CTL);
+			wmb();
+			if (!tprc) {
+				ice->tpkey_received = true;
+				dev_info(ice->dev, "HWKM TPKEY broadcast OK (rx_status=0x%x)\n", tpsts);
+			} else {
+				dev_warn(ice->dev, "HWKM TPKEY broadcast deferred/err=%d (rx_status=0x%x)\n",
+					 tprc, tpsts);
+			}
+		}
+	}
 	ice->hwkm_init_complete = true;
 }
 
@@ -332,12 +380,22 @@ static int qcom_ice_program_wrapped_key(struct qcom_ice *ice, unsigned int slot,
 		return -EINVAL;
 	}
 
+	if (!ice->tpkey_received) {
+		int (*tp_cb)(void) = READ_ONCE(qcom_ice_tpkey_broadcast_cb);
+		if (tp_cb) {
+			qcom_ice_hwkm_init(ice);
+		} else {
+			dev_warn_ratelimited(dev, "TPKEY broadcast callback not registered yet!\n");
+		}
+	}
+
 	/* Clear CFGE before programming the key. */
 	qcom_ice_writel(ice, 0x0, QCOM_ICE_REG_CRYPTOCFG(slot));
+	wmb();
 
 	/* Call into TrustZone to program the wrapped key using HWKM. */
-	err = qcom_scm_ice_set_key(translate_hwkm_slot(ice, slot), bkey->bytes,
-				   bkey->size, cfg.capidx, cfg.dusize);
+	err = qcom_scm_ice_set_wrapped_key(translate_hwkm_slot(ice, slot), bkey->bytes,
+					   bkey->size, cfg.capidx, cfg.dusize);
 	if (err) {
 		dev_err_ratelimited(dev,
 				    "qcom_scm_ice_set_key failed; err=%d, slot=%u\n",
@@ -400,8 +458,10 @@ EXPORT_SYMBOL_GPL(qcom_ice_program_key);
 
 int qcom_ice_evict_key(struct qcom_ice *ice, int slot)
 {
-	if (ice->hwkm_init_complete)
+	if (ice->hwkm_init_complete) {
 		slot = translate_hwkm_slot(ice, slot);
+		return qcom_scm_ice_clear_key(slot);
+	}
 	return qcom_scm_ice_invalidate_key(slot);
 }
 EXPORT_SYMBOL_GPL(qcom_ice_evict_key);
@@ -552,7 +612,9 @@ static struct qcom_ice *qcom_ice_create(struct device *dev,
 	 * Also, enable the clock before we check what HW version the driver
 	 * supports.
 	 */
-	engine->core_clk = devm_clk_get_optional_enabled(dev, "ice_core_clk");
+	engine->core_clk = devm_clk_get_optional_enabled(dev, "core_clk_ice");
+	if (!engine->core_clk)
+		engine->core_clk = devm_clk_get_optional_enabled(dev, "ice_core_clk");
 	if (!engine->core_clk)
 		engine->core_clk = devm_clk_get_optional_enabled(dev, "ice");
 	if (!engine->core_clk)
@@ -563,6 +625,8 @@ static struct qcom_ice *qcom_ice_create(struct device *dev,
 		return ERR_CAST(engine->core_clk);
 
 	engine->iface_clk = devm_clk_get_optional_enabled(dev, "iface");
+	if (!engine->iface_clk)
+		engine->iface_clk = devm_clk_get_optional_enabled(dev, "iface_clk");
 	if (IS_ERR(engine->iface_clk))
 		return ERR_CAST(engine->iface_clk);
 

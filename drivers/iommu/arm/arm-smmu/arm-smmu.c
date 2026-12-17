@@ -33,6 +33,8 @@
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
 #include <linux/ratelimit.h>
+#include <linux/of_platform.h>
+#include <linux/regulator/consumer.h>
 #include <linux/slab.h>
 #include <linux/string_choices.h>
 
@@ -871,10 +873,9 @@ static int arm_smmu_init_domain_context(struct arm_smmu_domain *smmu_domain,
 		cfg->irptndx = ARM_SMMU_INVALID_IRPTNDX;
 	}
 
-	mutex_unlock(&smmu_domain->init_mutex);
-
 	/* Publish page table ops for map/unmap */
 	smmu_domain->pgtbl_ops = pgtbl_ops;
+	mutex_unlock(&smmu_domain->init_mutex);
 	return 0;
 
 out_clear_smmu:
@@ -916,17 +917,35 @@ static void arm_smmu_destroy_domain_context(struct arm_smmu_domain *smmu_domain)
 	arm_smmu_rpm_put(smmu);
 }
 
+static bool arm_smmu_has_pinned_stream(struct device *dev,
+				       struct arm_smmu_master_cfg *cfg)
+{
+	struct iommu_fwspec *fwspec = dev_iommu_fwspec_get(dev);
+	struct arm_smmu_device *smmu = cfg->smmu;
+	bool pinned = false;
+	int i, idx;
+
+	if (!smmu->smrs)
+		return false;
+
+	mutex_lock(&smmu->stream_map_mutex);
+	for_each_cfg_sme(cfg, fwspec, i, idx) {
+		if (idx != INVALID_SMENDX && smmu->smrs[idx].pinned) {
+			pinned = true;
+			break;
+		}
+	}
+	mutex_unlock(&smmu->stream_map_mutex);
+	return pinned;
+}
+
 static struct iommu_domain *arm_smmu_domain_alloc_paging(struct device *dev)
 {
 	struct arm_smmu_domain *smmu_domain;
 	struct arm_smmu_master_cfg *cfg = dev_iommu_priv_get(dev);
 	struct arm_smmu_device *smmu = cfg->smmu;
+	int ret;
 
-	/*
-	 * Allocate the domain and initialise some of its data structures.
-	 * We can't really do anything meaningful until we've added a
-	 * master.
-	 */
 	smmu_domain = kzalloc(sizeof(*smmu_domain), GFP_KERNEL);
 	if (!smmu_domain)
 		return NULL;
@@ -935,7 +954,25 @@ static struct iommu_domain *arm_smmu_domain_alloc_paging(struct device *dev)
 	spin_lock_init(&smmu_domain->cb_lock);
 	smmu_domain->domain.pgsize_bitmap = smmu->pgsize_bitmap;
 
+	/*
+	 * The core installs firmware direct mappings before the first attach.
+	 * A running display must be able to scan out throughout that switch.
+	 */
+	if (arm_smmu_has_pinned_stream(dev, cfg)) {
+		ret = arm_smmu_rpm_get(smmu);
+		if (ret < 0)
+			goto free_domain;
+		ret = arm_smmu_init_domain_context(smmu_domain, smmu, dev);
+		arm_smmu_rpm_put(smmu);
+		if (ret)
+			goto free_domain;
+	}
+
 	return &smmu_domain->domain;
+
+free_domain:
+	kfree(smmu_domain);
+	return ERR_PTR(ret);
 }
 
 static void arm_smmu_domain_free(struct iommu_domain *domain)
@@ -1070,11 +1107,43 @@ static int arm_smmu_find_sme(struct arm_smmu_device *smmu, u16 id, u16 mask)
 	return free_idx;
 }
 
+static void arm_smmu_unpin_sme_cb(struct arm_smmu_device *smmu, int idx, u8 old_cb)
+{
+	int j;
+
+	smmu->smrs[idx].pinned = false;
+
+	if (old_cb >= smmu->num_context_banks || !test_bit(old_cb, smmu->pinned_cb_map))
+		return;
+
+	for (j = 0; j < smmu->num_mapping_groups; j++) {
+		if (smmu->smrs[j].pinned && smmu->s2crs[j].cbndx == old_cb)
+			return;
+	}
+	clear_bit(old_cb, smmu->pinned_cb_map);
+	if (!smmu->cbs[old_cb].cfg)
+		clear_bit(old_cb, smmu->context_map);
+}
+
 static bool arm_smmu_free_sme(struct arm_smmu_device *smmu, int idx)
 {
 	if (--smmu->s2crs[idx].count)
 		return false;
 
+	if (smmu->smrs && smmu->smrs[idx].pinned) {
+		/*
+		 * A failed claim may have staged a narrower matcher. Keep the
+		 * live firmware route and synchronise the shadow for a retry.
+		 */
+		u32 smr = arm_smmu_gr0_read(smmu, ARM_SMMU_GR0_SMR(idx));
+
+		if (!(smmu->features & ARM_SMMU_FEAT_EXIDS))
+			smr &= ~ARM_SMMU_SMR_VALID;
+		smmu->smrs[idx].id = FIELD_GET(ARM_SMMU_SMR_ID, smr);
+		smmu->smrs[idx].mask = FIELD_GET(ARM_SMMU_SMR_MASK, smr);
+		smmu->s2crs[idx].group = NULL;
+		return false;
+	}
 	smmu->s2crs[idx] = s2cr_init_val;
 	if (smmu->smrs)
 		smmu->smrs[idx].valid = false;
@@ -1154,15 +1223,24 @@ static void arm_smmu_master_install_s2crs(struct arm_smmu_master_cfg *cfg,
 	struct arm_smmu_s2cr *s2cr = smmu->s2crs;
 	int i, idx;
 
+	mutex_lock(&smmu->stream_map_mutex);
 	for_each_cfg_sme(cfg, fwspec, i, idx) {
-		if (type == s2cr[idx].type && cbndx == s2cr[idx].cbndx)
+		u8 old_cb = s2cr[idx].cbndx;
+
+		if (type == s2cr[idx].type && cbndx == old_cb)
 			continue;
 
 		s2cr[idx].type = type;
 		s2cr[idx].privcfg = S2CR_PRIVCFG_DEFAULT;
 		s2cr[idx].cbndx = cbndx;
 		arm_smmu_write_s2cr(smmu, idx);
+		if (smmu->smrs && smmu->smrs[idx].pinned) {
+			/* Complete the MMIO switch before recycling the old bank. */
+			arm_smmu_gr0_read(smmu, ARM_SMMU_GR0_S2CR(idx));
+			arm_smmu_unpin_sme_cb(smmu, idx, old_cb);
+		}
 	}
+	mutex_unlock(&smmu->stream_map_mutex);
 }
 
 static int arm_smmu_attach_dev(struct iommu_domain *domain, struct device *dev)
@@ -1671,8 +1749,10 @@ static void arm_smmu_device_reset(struct arm_smmu_device *smmu)
 	for (i = 0; i < smmu->num_mapping_groups; ++i)
 		arm_smmu_write_sme(smmu, i);
 
-	/* Make sure all context banks are disabled and clear CB_FSR  */
+	/* Make sure all unpinned context banks are disabled and clear CB_FSR */
 	for (i = 0; i < smmu->num_context_banks; ++i) {
+		if (test_bit(i, smmu->pinned_cb_map))
+			continue;
 		arm_smmu_write_context_bank(smmu, i);
 		arm_smmu_cb_write(smmu, i, ARM_SMMU_CB_FSR, ARM_SMMU_CB_FSR_FAULT);
 	}
@@ -2181,6 +2261,41 @@ static int arm_smmu_device_probe(struct platform_device *pdev)
 		return err;
 	}
 	smmu->num_clks = err;
+
+	if (dev->of_node && of_device_is_compatible(dev->of_node, "qcom,adreno-smmu")) {
+		static const char * const req_bound_devs[] = {
+			"/soc/interconnect@1500000",
+			"/soc/interconnect@24100000",
+			"/soc/interconnect@7430000",
+			"/soc/ufshc@1d84000",
+		};
+		int n;
+
+		for (n = 0; n < ARRAY_SIZE(req_bound_devs); n++) {
+			struct device_node *ic_np = of_find_node_by_path(req_bound_devs[n]);
+			struct platform_device *ic_pdev;
+
+			if (!ic_np)
+				continue;
+			ic_pdev = of_find_device_by_node(ic_np);
+			of_node_put(ic_np);
+			if (!ic_pdev || !device_is_bound(&ic_pdev->dev)) {
+				if (ic_pdev)
+					put_device(&ic_pdev->dev);
+				return -EPROBE_DEFER;
+			}
+			put_device(&ic_pdev->dev);
+		}
+	}
+
+	if (dev->of_node && of_find_property(dev->of_node, "vdd-supply", NULL)) {
+		struct regulator *vdd = devm_regulator_get(dev, "vdd");
+		if (IS_ERR(vdd))
+			return dev_err_probe(dev, PTR_ERR(vdd), "failed to get vdd-supply\n");
+		err = regulator_enable(vdd);
+		if (err)
+			return dev_err_probe(dev, err, "failed to enable vdd-supply\n");
+	}
 
 	err = clk_bulk_prepare_enable(smmu->num_clks, smmu->clks);
 	if (err)

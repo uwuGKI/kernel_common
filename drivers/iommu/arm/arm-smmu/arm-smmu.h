@@ -316,6 +316,7 @@ struct arm_smmu_device {
 	u32				num_context_banks;
 	u32				num_s2_context_banks;
 	DECLARE_BITMAP(context_map, ARM_SMMU_MAX_CBS);
+	DECLARE_BITMAP(pinned_cb_map, ARM_SMMU_MAX_CBS);
 	struct arm_smmu_cb		*cbs;
 	atomic_t			irptndx;
 
@@ -537,6 +538,10 @@ static inline void arm_smmu_writeq(struct arm_smmu_device *smmu, int page,
 	arm_smmu_writeq((s), ARM_SMMU_CB((s), (n)), (o), (v))
 
 struct arm_smmu_device *arm_smmu_impl_init(struct arm_smmu_device *smmu);
+int qcom_iommu_get_context_bank_nr(struct iommu_domain *domain);
+int qcom_iommu_get_asid_nr(struct iommu_domain *domain);
+int qcom_iommu_set_fault_model(struct iommu_domain *domain, int fault_model);
+int qcom_iommu_set_secure_vmid(struct iommu_domain *domain, int vmid);
 struct arm_smmu_device *nvidia_smmu_impl_init(struct arm_smmu_device *smmu);
 struct arm_smmu_device *qcom_smmu_impl_init(struct arm_smmu_device *smmu);
 

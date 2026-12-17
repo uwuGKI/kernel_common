@@ -188,21 +188,35 @@ static void qcom_adreno_smmu_set_prr_addr(const void *cookie, phys_addr_t page_a
 	pm_runtime_put_autosuspend(smmu->dev);
 }
 
+static void qcom_adreno_smmu_resume_translation(const void *cookie, bool terminate)
+{
+	struct arm_smmu_domain *smmu_domain = (void *)cookie;
+	struct arm_smmu_cfg *cfg = &smmu_domain->cfg;
+	struct arm_smmu_device *smmu = smmu_domain->smmu;
+	u32 reg = 0;
+
+	if (terminate)
+		reg |= ARM_SMMU_RESUME_TERMINATE;
+
+	arm_smmu_cb_write(smmu, cfg->cbndx, ARM_SMMU_CB_RESUME, reg);
+}
+
 #define QCOM_ADRENO_SMMU_GPU_SID 0
+#define QCOM_ADRENO_SMMU_GPU_LPAC_SID 1
 
 static bool qcom_adreno_smmu_is_gpu_device(struct device *dev)
 {
 	struct iommu_fwspec *fwspec = dev_iommu_fwspec_get(dev);
 	int i;
 
-	/*
-	 * The GPU will always use SID 0 so that is a handy way to uniquely
-	 * identify it and configure it for per-instance pagetables
-	 */
+	if (!fwspec)
+		return false;
+
 	for (i = 0; i < fwspec->num_ids; i++) {
 		u16 sid = FIELD_GET(ARM_SMMU_SMR_ID, fwspec->ids[i]);
 
-		if (sid == QCOM_ADRENO_SMMU_GPU_SID)
+		if (sid == QCOM_ADRENO_SMMU_GPU_SID ||
+		    sid == QCOM_ADRENO_SMMU_GPU_LPAC_SID)
 			return true;
 	}
 
@@ -277,9 +291,9 @@ static int qcom_adreno_smmu_alloc_context_bank(struct arm_smmu_domain *smmu_doma
 	 */
 	if (qcom_adreno_smmu_is_gpu_device(dev)) {
 		start = 0;
-		count = 1;
+		count = 2;
 	} else {
-		start = 1;
+		start = 2;
 		count = smmu->num_context_banks;
 	}
 
@@ -326,8 +340,13 @@ static int qcom_adreno_smmu_init_context(struct arm_smmu_domain *smmu_domain,
 
 	if (client_match)
 		qcom_smmu_set_actlr_dev(dev, smmu, cbndx, client_match);
+	if (np) {
+		u32 actlr_tbl[3];
+		if (!of_property_read_u32_array(np, "qcom,actlr", actlr_tbl, 3))
+			arm_smmu_cb_write(smmu, cbndx, ARM_SMMU_CB_ACTLR, actlr_tbl[2]);
+	}
 
-	/* Only enable split pagetables for the GPU device (SID 0) */
+	/* Only enable split pagetables for the GPU/LPAC devices (SID 0/1) */
 	if (!qcom_adreno_smmu_is_gpu_device(dev))
 		return 0;
 
@@ -351,15 +370,13 @@ static int qcom_adreno_smmu_init_context(struct arm_smmu_domain *smmu_domain,
 	priv->set_ttbr0_cfg = qcom_adreno_smmu_set_ttbr0_cfg;
 	priv->get_fault_info = qcom_adreno_smmu_get_fault_info;
 	priv->set_stall = qcom_adreno_smmu_set_stall;
+	priv->resume_translation = qcom_adreno_smmu_resume_translation;
 	priv->set_prr_bit = NULL;
 	priv->set_prr_addr = NULL;
 
-	if (of_device_is_compatible(np, "qcom,smmu-500") &&
-	    !of_device_is_compatible(np, "qcom,sm8250-smmu-500") &&
-	    of_device_is_compatible(np, "qcom,adreno-smmu")) {
-		priv->set_prr_bit = qcom_adreno_smmu_set_prr_bit;
-		priv->set_prr_addr = qcom_adreno_smmu_set_prr_addr;
-	}
+	/* sm8550: never touch XPU-locked global 0x3da6008 PRR regs */
+	(void)qcom_adreno_smmu_set_prr_bit;
+	(void)qcom_adreno_smmu_set_prr_addr;
 
 	return 0;
 }
@@ -440,52 +457,143 @@ static int qcom_smmu_cfg_probe(struct arm_smmu_device *smmu)
 	 * If there are more than 128 groups, use the last reliable group to
 	 * detect if we need to apply the bypass quirk.
 	 */
-	if (smmu->num_mapping_groups > 128)
-		last_s2cr = ARM_SMMU_GR0_S2CR(127);
-	else
-		last_s2cr = ARM_SMMU_GR0_S2CR(smmu->num_mapping_groups - 1);
+	{
+		u32 idr0 = arm_smmu_gr0_read(smmu, ARM_SMMU_GR0_ID0);
+		u32 boot_scr0 = arm_smmu_gr0_read(smmu, ARM_SMMU_GR0_sCR0);
+		bool boot_exids = !!(boot_scr0 & ARM_SMMU_sCR0_EXIDENABLE);
+		unsigned int safe_probe_max = min(smmu->num_mapping_groups, 128U);
+		int probe_idx = (int)safe_probe_max - 1;
+		u32 orig_s2cr;
+		const __be32 *handoff_cells = NULL;
+		int num_handoff = 0;
 
-	/*
-	 * With some firmware versions writes to S2CR of type FAULT are
-	 * ignored, and writing BYPASS will end up written as FAULT in the
-	 * register. Perform a write to S2CR to detect if this is the case and
-	 * if so reserve a context bank to emulate bypass streams.
-	 */
-	reg = FIELD_PREP(ARM_SMMU_S2CR_TYPE, S2CR_TYPE_BYPASS) |
-	      FIELD_PREP(ARM_SMMU_S2CR_CBNDX, 0xff) |
-	      FIELD_PREP(ARM_SMMU_S2CR_PRIVCFG, S2CR_PRIVCFG_DEFAULT);
-	arm_smmu_gr0_write(smmu, last_s2cr, reg);
-	reg = arm_smmu_gr0_read(smmu, last_s2cr);
-	if (FIELD_GET(ARM_SMMU_S2CR_TYPE, reg) != S2CR_TYPE_BYPASS) {
-		qsmmu->bypass_quirk = true;
-		qsmmu->bypass_cbndx = smmu->num_context_banks - 1;
+		dev_info(smmu->dev,
+			 "boot IDR0=0x%08x sCR0=0x%08x (FEAT_EXIDS=%d, boot_EXIDENABLE=%d, groups=%u, cbs=%u)\n",
+			 idr0, boot_scr0, !!(smmu->features & ARM_SMMU_FEAT_EXIDS),
+			 boot_exids, smmu->num_mapping_groups, smmu->num_context_banks);
 
-		set_bit(qsmmu->bypass_cbndx, smmu->context_map);
-
-		arm_smmu_cb_write(smmu, qsmmu->bypass_cbndx, ARM_SMMU_CB_SCTLR, 0);
-
-		reg = FIELD_PREP(ARM_SMMU_CBAR_TYPE, CBAR_TYPE_S1_TRANS_S2_BYPASS);
-		arm_smmu_gr1_write(smmu, ARM_SMMU_GR1_CBAR(qsmmu->bypass_cbndx), reg);
-
-		if (smmu->num_mapping_groups > 128) {
-			dev_notice(smmu->dev, "\tLimiting the stream matching groups to 128\n");
-			smmu->num_mapping_groups = 128;
+		if (smmu->dev && smmu->dev->of_node) {
+			handoff_cells = of_get_property(smmu->dev->of_node, "qcom,handoff-smrs", NULL);
+			if (handoff_cells) {
+				num_handoff = of_property_count_elems_of_size(
+					smmu->dev->of_node, "qcom,handoff-smrs", sizeof(u32) * 2);
+				if (num_handoff < 0)
+					num_handoff = 0;
+			}
 		}
-	}
 
-	for (i = 0; i < smmu->num_mapping_groups; i++) {
-		smr = arm_smmu_gr0_read(smmu, ARM_SMMU_GR0_SMR(i));
+		/* 1. Find an unused SMR slot < 128 to probe S2CR BYPASS quirk without disturbing live streams */
+		while (probe_idx >= 0) {
+			u32 p_s2cr = arm_smmu_gr0_read(smmu, ARM_SMMU_GR0_S2CR(probe_idx));
+			u32 p_smr = arm_smmu_gr0_read(smmu, ARM_SMMU_GR0_SMR(probe_idx));
+			bool p_valid = boot_exids ?
+				!!FIELD_GET(ARM_SMMU_S2CR_EXIDVALID, p_s2cr) :
+				!!FIELD_GET(ARM_SMMU_SMR_VALID, p_smr);
+			if (!p_valid)
+				break;
+			probe_idx--;
+		}
 
-		if (FIELD_GET(ARM_SMMU_SMR_VALID, smr)) {
-			/* Ignore valid bit for SMR mask extraction. */
-			smr &= ~ARM_SMMU_SMR_VALID;
-			smmu->smrs[i].id = FIELD_GET(ARM_SMMU_SMR_ID, smr);
-			smmu->smrs[i].mask = FIELD_GET(ARM_SMMU_SMR_MASK, smr);
-			smmu->smrs[i].valid = true;
+		if (probe_idx >= 0) {
+			last_s2cr = ARM_SMMU_GR0_S2CR(probe_idx);
+			orig_s2cr = arm_smmu_gr0_read(smmu, last_s2cr);
+			reg = FIELD_PREP(ARM_SMMU_S2CR_TYPE, S2CR_TYPE_BYPASS) |
+			      FIELD_PREP(ARM_SMMU_S2CR_CBNDX, 0xff) |
+			      FIELD_PREP(ARM_SMMU_S2CR_PRIVCFG, S2CR_PRIVCFG_DEFAULT);
+			arm_smmu_gr0_write(smmu, last_s2cr, reg);
+			reg = arm_smmu_gr0_read(smmu, last_s2cr);
+			arm_smmu_gr0_write(smmu, last_s2cr, orig_s2cr);
 
-			smmu->s2crs[i].type = S2CR_TYPE_BYPASS;
-			smmu->s2crs[i].privcfg = S2CR_PRIVCFG_DEFAULT;
-			smmu->s2crs[i].cbndx = 0xff;
+			if (FIELD_GET(ARM_SMMU_S2CR_TYPE, reg) != S2CR_TYPE_BYPASS) {
+				qsmmu->bypass_quirk = true;
+				if (smmu->num_mapping_groups > 128) {
+					dev_notice(smmu->dev, "\tLimiting the stream matching groups to 128\n");
+					smmu->num_mapping_groups = 128;
+				}
+			}
+		}
+
+		/* 2. Scan all active bootloader SMRs using boot_scr0.EXIDENABLE */
+		if (smmu->smrs) {
+			for (i = 0; i < smmu->num_mapping_groups; i++) {
+				u32 s2cr = arm_smmu_gr0_read(smmu, ARM_SMMU_GR0_S2CR(i));
+				bool valid, allow_pin = false;
+				u16 id, mask;
+
+				smr = arm_smmu_gr0_read(smmu, ARM_SMMU_GR0_SMR(i));
+				if (boot_exids) {
+					valid = FIELD_GET(ARM_SMMU_S2CR_EXIDVALID, s2cr);
+					id = FIELD_GET(ARM_SMMU_SMR_ID, smr);
+					mask = FIELD_GET(ARM_SMMU_SMR_MASK, smr);
+				} else {
+					valid = FIELD_GET(ARM_SMMU_SMR_VALID, smr);
+					id = FIELD_GET(ARM_SMMU_SMR_ID, smr);
+					mask = FIELD_GET(ARM_SMMU_SMR_MASK, smr & ~ARM_SMMU_SMR_VALID);
+				}
+
+				if (!valid)
+					continue;
+
+				smmu->smrs[i].id = id;
+				smmu->smrs[i].mask = mask;
+				smmu->smrs[i].valid = true;
+
+				if (FIELD_GET(ARM_SMMU_S2CR_TYPE, s2cr) == S2CR_TYPE_TRANS &&
+				    handoff_cells && num_handoff > 0) {
+					int h;
+
+					for (h = 0; h < num_handoff; h++) {
+						u16 hid = (u16)be32_to_cpup(handoff_cells + h * 2);
+						u16 hmask = (u16)be32_to_cpup(handoff_cells + h * 2 + 1);
+
+						if ((hmask & mask) == hmask && !((hid ^ id) & ~mask)) {
+							allow_pin = true;
+							break;
+						}
+					}
+				}
+
+				if (allow_pin) {
+					u8 cb = FIELD_GET(ARM_SMMU_S2CR_CBNDX, s2cr);
+
+					smmu->smrs[i].pinned = true;
+					smmu->s2crs[i].type = S2CR_TYPE_TRANS;
+					smmu->s2crs[i].privcfg = FIELD_GET(ARM_SMMU_S2CR_PRIVCFG, s2cr);
+					smmu->s2crs[i].cbndx = cb;
+					if (cb < smmu->num_context_banks) {
+						set_bit(cb, smmu->context_map);
+						set_bit(cb, smmu->pinned_cb_map);
+					}
+					dev_info(smmu->dev,
+						 "Pinned handoff S1 SMR[%d] id=0x%x mask=0x%x cb=%u\n",
+						 i, id, mask, cb);
+				} else {
+					smmu->s2crs[i].type = S2CR_TYPE_BYPASS;
+					smmu->s2crs[i].privcfg = S2CR_PRIVCFG_DEFAULT;
+					smmu->s2crs[i].cbndx = 0xff;
+					dev_info(smmu->dev,
+						 "Bootloader bypass SMR[%d] id=0x%x mask=0x%x\n",
+						 i, id, mask);
+				}
+			}
+		}
+
+		/* 3. Reserve an unpinned context bank if bypass_quirk is active */
+		if (qsmmu->bypass_quirk) {
+			int cb_pick = (int)smmu->num_context_banks - 1;
+
+			while (cb_pick >= 0 && test_bit(cb_pick, smmu->context_map))
+				cb_pick--;
+			if (cb_pick < 0) {
+				dev_err(smmu->dev, "No free CB for bypass_quirk!\n");
+				return -ENOSPC;
+			}
+
+			qsmmu->bypass_cbndx = (u8)cb_pick;
+			set_bit(qsmmu->bypass_cbndx, smmu->context_map);
+			arm_smmu_cb_write(smmu, qsmmu->bypass_cbndx, ARM_SMMU_CB_SCTLR, 0);
+			reg = FIELD_PREP(ARM_SMMU_CBAR_TYPE, CBAR_TYPE_S1_TRANS_S2_BYPASS);
+			arm_smmu_gr1_write(smmu, ARM_SMMU_GR1_CBAR(qsmmu->bypass_cbndx), reg);
 		}
 	}
 
@@ -537,15 +645,32 @@ static void qcom_smmu_write_s2cr(struct arm_smmu_device *smmu, int idx)
 	reg = FIELD_PREP(ARM_SMMU_S2CR_TYPE, type) |
 	      FIELD_PREP(ARM_SMMU_S2CR_CBNDX, cbndx) |
 	      FIELD_PREP(ARM_SMMU_S2CR_PRIVCFG, s2cr->privcfg);
+	if ((smmu->features & ARM_SMMU_FEAT_EXIDS) && smmu->smrs &&
+	    smmu->smrs[idx].valid)
+		reg |= ARM_SMMU_S2CR_EXIDVALID;
 	arm_smmu_gr0_write(smmu, ARM_SMMU_GR0_S2CR(idx), reg);
 }
 
 static int qcom_smmu_def_domain_type(struct device *dev)
 {
+	const char *str = NULL;
 	const struct of_device_id *match =
 		of_match_device(qcom_smmu_client_of_match, dev);
 
-	return match ? IOMMU_DOMAIN_IDENTITY : 0;
+	if (match)
+		return IOMMU_DOMAIN_IDENTITY;
+
+	if (dev && dev->of_node) {
+		if (of_device_is_compatible(dev->of_node, "qcom,gen7-gmu") ||
+		    of_device_is_compatible(dev->of_node, "qcom,smmu-kgsl-cb") ||
+		    of_device_is_compatible(dev->of_node, "qcom,iommu-debug-usecase"))
+			return IOMMU_DOMAIN_IDENTITY;
+		if (!of_property_read_string(dev->of_node, "qcom,iommu-dma", &str) &&
+		    (!strcmp(str, "disabled") || !strcmp(str, "bypass")))
+			return IOMMU_DOMAIN_IDENTITY;
+	}
+
+	return 0;
 }
 
 static int qcom_sdm845_smmu500_reset(struct arm_smmu_device *smmu)
@@ -620,6 +745,48 @@ static const struct arm_smmu_impl qcom_adreno_smmu_500_impl = {
 	.tlb_sync = qcom_smmu_tlb_sync,
 	.context_fault_needs_threaded_irq = true,
 };
+
+int qcom_iommu_get_context_bank_nr(struct iommu_domain *domain)
+{
+	struct arm_smmu_domain *smmu_domain;
+
+	if (!domain)
+		return -EINVAL;
+	smmu_domain = container_of(domain, struct arm_smmu_domain, domain);
+	if (!smmu_domain->smmu)
+		return -EINVAL;
+	return smmu_domain->cfg.cbndx;
+}
+EXPORT_SYMBOL_GPL(qcom_iommu_get_context_bank_nr);
+
+int qcom_iommu_get_asid_nr(struct iommu_domain *domain)
+{
+	struct arm_smmu_domain *smmu_domain;
+
+	if (!domain)
+		return -EINVAL;
+	smmu_domain = container_of(domain, struct arm_smmu_domain, domain);
+	if (!smmu_domain->smmu)
+		return -EINVAL;
+	return smmu_domain->cfg.asid;
+}
+EXPORT_SYMBOL_GPL(qcom_iommu_get_asid_nr);
+
+int qcom_iommu_set_fault_model(struct iommu_domain *domain, int fault_model)
+{
+	(void)domain;
+	(void)fault_model;
+	return 0;
+}
+EXPORT_SYMBOL_GPL(qcom_iommu_set_fault_model);
+
+int qcom_iommu_set_secure_vmid(struct iommu_domain *domain, int vmid)
+{
+	(void)domain;
+	(void)vmid;
+	return -EOPNOTSUPP;
+}
+EXPORT_SYMBOL_GPL(qcom_iommu_set_secure_vmid);
 
 static struct arm_smmu_device *qcom_smmu_create(struct arm_smmu_device *smmu,
 		const struct qcom_smmu_match_data *data)

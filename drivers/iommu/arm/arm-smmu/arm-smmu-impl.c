@@ -132,7 +132,13 @@ int arm_mmu500_reset(struct arm_smmu_device *smmu)
 	 * Disable MMU-500's not-particularly-beneficial next-page
 	 * prefetcher for the sake of at least 5 known errata.
 	 */
+	if (smmu->dev && smmu->dev->of_node &&
+	    of_device_is_compatible(smmu->dev->of_node, "qcom,qsmmu-v500"))
+		return 0;
+
 	for (int i = 0; i < smmu->num_context_banks; ++i) {
+		if (test_bit(i, smmu->pinned_cb_map))
+			continue;
 		reg = arm_smmu_cb_read(smmu, i, ARM_SMMU_CB_ACTLR);
 		reg &= ~ARM_MMU500_ACTLR_CPRE;
 		arm_smmu_cb_write(smmu, i, ARM_SMMU_CB_ACTLR, reg);
